@@ -236,15 +236,37 @@ func (ts *TransformService) processSarifFiles(ctx context.Context, workerId int,
 			repoFullName := ts.getRepoFullNameFromRun(run, sarifFile)
 			var repoRowId int32
 			masterResult.reposMu.RLock()
-			if repo, found := masterResult.Repositories[strings.ToLower(repoFullName)]; found {
+			repo, found := masterResult.Repositories[strings.ToLower(repoFullName)]
+			masterResult.reposMu.RUnlock()
+
+			if found {
 				repoRowId = repo.RowId
 			} else {
-				ts.logger.Warn("repository not found in repos.json",
-					"worker_id", workerId,
-					"repo_full_name", repoFullName,
-					"sarif_file", sarifFile)
+				// The repository may have been renamed or transferred since the
+				// MRVA analysis was created.  The SARIF filename was built from
+				// the original name in repos.json, so derive the key from it
+				// and scan the existing map.
+				repo = ts.findRepoByFilename(sarifFile, masterResult)
+				if repo != nil {
+					repoRowId = repo.RowId
+					ts.logger.Info("resolved renamed repository via SARIF filename",
+						"worker_id", workerId,
+						"vcs_name", repoFullName,
+						"resolved_name", repo.RepositoryFullName,
+						"sarif_file", sarifFile)
+
+					// Cache under the new canonical name so future lookups hit directly.
+					masterResult.reposMu.Lock()
+					masterResult.Repositories[strings.ToLower(repoFullName)] = repo
+					masterResult.reposMu.Unlock()
+				} else {
+					ts.logger.Error("repository not found in repos.json",
+						"worker_id", workerId,
+						"repo_full_name", repoFullName,
+						"sarif_file", sarifFile)
+					continue // skip run — alerts cannot exist without a repository
+				}
 			}
-			masterResult.reposMu.RUnlock()
 
 			// Extract rules and write directly to master (with auto-deduplication)
 			ruleMap := ts.extractRules(run, masterResult)
@@ -374,6 +396,29 @@ func (ts *TransformService) getRepoFullNameFromRun(run models.SarifRun, sarifFil
 		}
 	}
 	return sarifFile // Fallback to filename
+}
+
+// findRepoByFilename resolves a repository when the versionControlProvenance
+// name doesn't match repos.json (e.g. after a rename/transfer).  SARIF
+// filenames are formatted as:
+//
+//	{owner}-{repo}-{controller_owner}-{controller_repo}-results.sarif
+//
+// We strip the known controller suffix to get the sanitised owner-repo key,
+// then scan the Repositories map for a match.
+func (ts *TransformService) findRepoByFilename(filename string, masterResult *ResultCollector) *models.SQLRepository {
+	suffix := "-" + strings.ToLower(strings.ReplaceAll(ts.controllerRepo, "/", "-")) + "-results.sarif"
+	sanitizedKey := strings.TrimSuffix(strings.ToLower(filename), suffix)
+
+	masterResult.reposMu.RLock()
+	defer masterResult.reposMu.RUnlock()
+
+	for _, repo := range masterResult.Repositories {
+		if strings.ToLower(strings.ReplaceAll(repo.RepositoryFullName, "/", "-")) == sanitizedKey {
+			return repo
+		}
+	}
+	return nil
 }
 
 // extractRules extracts rules from SARIF run
