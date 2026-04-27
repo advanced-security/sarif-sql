@@ -254,11 +254,6 @@ func (ts *TransformService) processSarifFiles(ctx context.Context, workerId int,
 						"vcs_name", repoFullName,
 						"resolved_name", repo.RepositoryFullName,
 						"sarif_file", sarifFile)
-
-					// Cache under the new canonical name so future lookups hit directly.
-					masterResult.reposMu.Lock()
-					masterResult.Repositories[strings.ToLower(repoFullName)] = repo
-					masterResult.reposMu.Unlock()
 				} else {
 					ts.logger.Error("repository not found in repos.json",
 						"worker_id", workerId,
